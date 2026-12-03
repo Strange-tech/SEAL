@@ -1,16 +1,17 @@
 """LLM provider layer.
 
-Supports two OpenAI-compatible providers — DeepSeek and Qwen (DashScope).
+Supports OpenAI, DeepSeek, and Qwen (DashScope) through Chat Completions.
 
-Select a provider with `--provider <deepseek|qwen>` (CLI) or the `PROVIDER`
-environment variable (defaults to ``deepseek``). Model selection priority:
+Select a provider with `--provider <deepseek|openai|qwen>` (CLI) or the `PROVIDER`
+environment variable. BaseAgent recognizes the official OpenAI endpoint and
+otherwise defaults to DeepSeek. Model selection priority:
 
     1. `--model <id>` CLI flag
-    2. per-provider env var (`DEEPSEEK_MODEL` / `QWEN_MODEL`)
-    3. generic `MODEL` env var (DeepSeek only, for backward compatibility)
+    2. per-provider env var (`OPENAI_MODEL`, `DEEPSEEK_MODEL`, or `QWEN_MODEL`)
+    3. generic `MODEL` env var (OpenAI and DeepSeek)
     4. provider default model
 
-API keys come from ``OPENAI_API_KEY`` (DeepSeek, existing setup) and
+API keys come from ``OPENAI_API_KEY`` (OpenAI and the legacy DeepSeek setup) and
 ``DASHSCOPE_API_KEY`` (Qwen).
 """
 
@@ -26,6 +27,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,19 @@ class ProviderSpec:
     honor_generic_model: bool = False
     extra_body: dict[str, Any] = field(default_factory=dict)
     supports_image_content: bool = False  # image switch: keep/drop image parts
+    max_tokens_field: str = "max_tokens"
+
+    def resolve_base_url(self) -> str:
+        override = os.environ.get(f"{self.name.upper()}_BASE_URL")
+        if not override and self.name == "deepseek":
+            override = os.environ.get("OPENAI_BASE_URL")
+        return (override or self.base_url).rstrip("/")
+
+    def resolve_model(self, model: str | None = None) -> str:
+        env_model = os.environ.get(self.model_env)
+        if not env_model and self.honor_generic_model:
+            env_model = os.environ.get("MODEL")
+        return model or env_model or self.default_model
 
 
 PROVIDERS: dict[str, ProviderSpec] = {
@@ -52,6 +67,16 @@ PROVIDERS: dict[str, ProviderSpec] = {
         honor_generic_model=True,  # keep reading MODEL env (backward compat)
         extra_body={"reasoning_effort": "low", "temperature": 0.7},
         supports_image_content=True,  # DeepSeek-flash supports image content and v4-pro is text-only
+    ),
+    "openai": ProviderSpec(
+        name="openai",
+        base_url="https://api.openai.com/v1",
+        api_key_env="OPENAI_API_KEY",
+        default_model="gpt-6.1-sol",
+        model_env="OPENAI_MODEL",
+        honor_generic_model=True,
+        max_tokens_field="max_completion_tokens",
+        supports_image_content=True,
     ),
     "qwen": ProviderSpec(
         name="qwen",
@@ -67,6 +92,16 @@ PROVIDERS: dict[str, ProviderSpec] = {
 }
 
 
+def default_provider() -> str:
+    """Recognize the OpenAI endpoint in an existing generic configuration."""
+    try:
+        if urlsplit(os.environ.get("OPENAI_BASE_URL", "")).hostname == "api.openai.com":
+            return "openai"
+    except ValueError:
+        pass
+    return "deepseek"
+
+
 class Provider:
     """A resolved provider: endpoint + credentials + model + provider-specific body."""
 
@@ -78,10 +113,7 @@ class Provider:
         self.name = spec.name
         self.spec = spec
 
-        base_override = os.environ.get(f"{spec.name.upper()}_BASE_URL", "")
-        if not base_override and spec.name == "deepseek":
-            base_override = os.environ.get("OPENAI_BASE_URL", "")  # backward compat
-        self.base_url = (base_override or spec.base_url).rstrip("/")
+        self.base_url = spec.resolve_base_url()
 
         self.api_key = api_key or os.environ.get(spec.api_key_env, "")
         if not self.api_key:
@@ -89,10 +121,7 @@ class Provider:
                 f"Missing API key for provider {self.name!r}; set {spec.api_key_env}"
             )
 
-        env_model = os.environ.get(spec.model_env, "")
-        if not env_model and spec.honor_generic_model:
-            env_model = os.environ.get("MODEL", "")
-        self.model = model or env_model or spec.default_model
+        self.model = spec.resolve_model(model)
         self.max_tokens = spec.max_tokens
 
     def send(self, history, tools=None, stream=False) -> dict:
@@ -197,7 +226,7 @@ def _post(provider: Provider, history, tools, stream=False) -> dict:
 
     payload: dict[str, Any] = {
         "model": provider.model,
-        "max_tokens": provider.max_tokens,
+        provider.spec.max_tokens_field: provider.max_tokens,
         "messages": messages,
     }
     payload.update(provider.spec.extra_body)

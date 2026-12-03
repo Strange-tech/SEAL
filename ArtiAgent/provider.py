@@ -1,16 +1,16 @@
 """LLM provider layer.
 
-Supports two OpenAI-compatible providers — DeepSeek and Qwen (DashScope).
+Supports OpenAI, DeepSeek, and Qwen (DashScope) through Chat Completions.
 
-Select a provider with `--provider <deepseek|qwen>` (CLI) or the `PROVIDER`
+Select a provider with `--provider <deepseek|openai|qwen>` (CLI) or the `PROVIDER`
 environment variable (defaults to ``deepseek``). Model selection priority:
 
     1. `--model <id>` CLI flag
-    2. per-provider env var (`DEEPSEEK_MODEL` / `QWEN_MODEL`)
-    3. generic `MODEL` env var (DeepSeek only, for backward compatibility)
+    2. per-provider env var (`OPENAI_MODEL`, `DEEPSEEK_MODEL`, or `QWEN_MODEL`)
+    3. generic `MODEL` env var (OpenAI and DeepSeek)
     4. provider default model
 
-API keys come from ``OPENAI_API_KEY`` (DeepSeek, existing setup) and
+API keys come from ``OPENAI_API_KEY`` (OpenAI and the legacy DeepSeek setup) and
 ``DASHSCOPE_API_KEY`` (Qwen).
 """
 
@@ -38,6 +38,7 @@ class ProviderSpec:
     honor_generic_model: bool = False
     extra_body: dict[str, Any] = field(default_factory=dict)
     supports_image_content: bool = False  # image switch: keep/drop image parts
+    max_tokens_field: str = "max_tokens"
 
 
 PROVIDERS: dict[str, ProviderSpec] = {
@@ -51,6 +52,16 @@ PROVIDERS: dict[str, ProviderSpec] = {
         honor_generic_model=True,  # keep reading MODEL env (backward compat)
         extra_body={"reasoning_effort": "low", "temperature": 0.7},
         supports_image_content=True,  # DeepSeek-flash supports image content and v4-pro is text-only
+    ),
+    "openai": ProviderSpec(
+        name="openai",
+        base_url="https://api.openai.com/v1",
+        api_key_env="OPENAI_API_KEY",
+        default_model="gpt-6.1-sol",
+        model_env="OPENAI_MODEL",
+        honor_generic_model=True,
+        max_tokens_field="max_completion_tokens",
+        supports_image_content=True,
     ),
     "qwen": ProviderSpec(
         name="qwen",
@@ -192,7 +203,7 @@ def _post(provider: Provider, history, tools) -> dict:
 
     payload: dict[str, Any] = {
         "model": provider.model,
-        "max_tokens": provider.max_tokens,
+        provider.spec.max_tokens_field: provider.max_tokens,
         "messages": messages,
     }
     payload.update(provider.spec.extra_body)

@@ -45,7 +45,7 @@ def _hint(name: str) -> Optional[str]:
     n = name.lower().replace("_", " ").replace("-", " ")
     if re.search(r"\b(?:screen|display|dial|face|front|monitor|television)\b", n):
         return "front"
-    if re.search(r"\b(?:seat|cushion)\b", n):
+    if re.search(r"\b(?:seat|cushion|chair|stool|bench|sofa)\b", n):
         return "seat"
     if re.search(r"\b(?:backrest|rear)\b", n) or re.search(r"\bback\b", n):
         return "back"
@@ -143,7 +143,37 @@ def _part_top_horizontal_center(part, tf, asset_root):
     return None
 
 
-# --- main analysis ----------------------------------------------------------
+# --- declarative front (primary) -------------------------------------------
+_FRONT_DIR = {
+    "+z": (0.0, 0.0, 1.0),
+    "-z": (0.0, 0.0, -1.0),
+    "+x": (1.0, 0.0, 0.0),
+    "-x": (-1.0, 0.0, 0.0),
+    "+y": (0.0, 1.0, 0.0),
+    "-y": (0.0, -1.0, 0.0),
+}
+
+
+def declared_front(model) -> Optional[float]:
+    """Read the LLM-declared functional front and return the correction yaw (deg).
+
+    The LLM sets ``object_model.meta["functional_front"]`` to the axis the
+    functional front ACTUALLY faces in its authored geometry (e.g. a chair whose
+    seat opening ended up at -z declares "-z"). Returns the yaw to rotate that
+    axis onto +z, or None if the declaration is missing/invalid.
+    """
+    meta = getattr(model, "meta", None) or {}
+    d = meta.get("functional_front")
+    if not isinstance(d, str):
+        return None
+    d = d.strip().lower().replace(" ", "")
+    v = _FRONT_DIR.get(d)
+    if v is None:
+        return None
+    return _correction_yaw(v)
+
+
+# --- heuristic analysis (currently UNUSED - kept for reference) -------------
 def analyze_front(model, asset_root=None) -> Optional[float]:
     """Return the correction yaw (deg) or None if the front is not confidently known."""
     parts = getattr(model, "parts", None)
@@ -237,29 +267,43 @@ def analyze_front(model, asset_root=None) -> Optional[float]:
             front = (0.0, 0.0, 1.0 if c[2] > 0 else -1.0)
         return _correction_yaw(front)
 
-    # 4) chair: a seat (horizontal slab) + a tall "back" part -> the front is the
-    #    side opposite the backrest. The backrest is the TOP portion of the back
-    #    part (isolated from its legs), whose horizontal position is read from the
-    #    mesh vertices so a nearly-symmetric frame AABB still resolves correctly.
-    seat = None
-    back = None
+    # 4) any "back" part (backrest / back panel / leg-back frame) -> the front is
+    #    the side opposite the backrest. The backrest is the TOP portion of the
+    #    back part (isolated from its legs), read from the mesh vertices so a
+    #    nearly-symmetric frame AABB still resolves correctly.
     for name, d in info.items():
-        dims = d["dims"]
-        if d["hint"] == "seat" and _horizontal_slab(dims):
-            seat = d
-        elif d["hint"] == "back" and dims[1] > 1.5 * max(dims[0], dims[2]):
-            back = d
-    if seat is not None and back is not None:
-        top = _part_top_horizontal_center(back["part"], back["tf"], asset_root)
-        if top is not None:
-            dz = top[1] - seat["center"][2]
-            dx = top[0] - seat["center"][0]
-            if abs(dz) > 1e-3 or abs(dx) > 1e-3:
-                if abs(dz) >= abs(dx):
-                    front = (0.0, 0.0, -1.0 if dz > 0 else 1.0)
-                else:
-                    front = (-1.0 if dx > 0 else 1.0, 0.0, 0.0)
-                return _correction_yaw(front)
+        if d["hint"] != "back":
+            continue
+        top = _part_top_horizontal_center(d["part"], d["tf"], asset_root)
+        if top is None:
+            continue
+        if abs(top[0]) < 1e-3 and abs(top[1]) < 1e-3:
+            continue
+        if abs(top[1]) >= abs(top[0]):
+            front = (0.0, 0.0, -1.0 if top[1] > 0 else 1.0)
+        else:
+            front = (-1.0 if top[0] > 0 else 1.0, 0.0, 0.0)
+        return _correction_yaw(front)
+
+    # 5) single-part seating (chair/stool/bench/sofa): the backrest is the TOP
+    #    portion, horizontally offset from the part's centre; the functional
+    #    front is the opposite side. Works for tall chairs AND wide sofas/benches
+    #    (a backless, symmetric seat has no horizontal offset -> skipped).
+    for name, d in info.items():
+        if d["hint"] != "seat":
+            continue
+        top = _part_top_horizontal_center(d["part"], d["tf"], asset_root)
+        if top is None:
+            continue
+        dx = top[0] - d["center"][0]
+        dz = top[1] - d["center"][2]
+        if abs(dx) < 1e-3 and abs(dz) < 1e-3:
+            continue
+        if abs(dz) >= abs(dx):
+            front = (0.0, 0.0, -1.0 if dz > 0 else 1.0)
+        else:
+            front = (-1.0 if dx > 0 else 1.0, 0.0, 0.0)
+        return _correction_yaw(front)
 
     return None
 
@@ -291,51 +335,51 @@ def rotate_aabb(
 
 
 def bake_urdf_yaw(urdf_path: Path, yaw_deg: float) -> Tuple[bool, str]:
-    """Insert a root fixed joint rotating the whole robot about y by ``yaw_deg``."""
+    """Insert a root fixed joint rotating the whole robot about y by ``yaw_deg``.
+
+    Uses plain string surgery on the URDF XML (no xml.etree / expat), so it works
+    even when the ``expat`` parser is unavailable in the runtime env.
+    """
     yaw_rad = math.radians(yaw_deg)
-    tree = ET.parse(urdf_path)
-    root = tree.getroot()
-    links = root.findall("link")
-    joints = root.findall("joint")
-    link_names = {l.get("name") for l in links}
-    child_names = set()
-    for j in joints:
-        child = j.find("child")
-        if child is not None:
-            child_names.add(child.get("link"))
+    text = Path(urdf_path).read_text(encoding="utf-8")
+
+    link_names = set(re.findall(r'<link\s+name="([^"]+)"', text))
+    child_names = set(re.findall(r'<child\s+link="([^"]+)"', text))
     roots = [n for n in link_names if n not in child_names]
     if len(roots) != 1:
-        return False, f"expected exactly 1 root link, got {roots}"
+        return False, "expected exactly 1 root link, got %s" % roots
     target = roots[0]
 
     base_name = "front_align_base"
     joint_name = "front_align_joint"
-    existing_joints = {j.get("name") for j in joints}
+    existing_joints = set(re.findall(r'<joint\s+name="([^"]+)"', text))
     i = 0
     while base_name in link_names or joint_name in existing_joints:
         i += 1
-        base_name = f"front_align_base_{i}"
-        joint_name = f"front_align_joint_{i}"
+        base_name = "front_align_base_%d" % i
+        joint_name = "front_align_joint_%d" % i
 
-    base = ET.SubElement(root, "link")
-    base.set("name", base_name)
-    jt = ET.SubElement(root, "joint")
-    jt.set("name", joint_name)
-    jt.set("type", "fixed")
-    origin = ET.SubElement(jt, "origin")
-    origin.set("xyz", "0 0 0")
-    origin.set("rpy", f"0 {yaw_rad:.9f} 0")
-    parent = ET.SubElement(jt, "parent")
-    parent.set("link", base_name)
-    child = ET.SubElement(jt, "child")
-    child.set("link", target)
-    tree.write(urdf_path, encoding="utf-8", xml_declaration=True)
+    injection = (
+        '<link name="%s" />\n'
+        '<joint name="%s" type="fixed">\n'
+        '  <origin xyz="0 0 0" rpy="0 %.9f 0" />\n'
+        '  <parent link="%s" />\n'
+        '  <child link="%s" />\n'
+        '</joint>\n'
+    ) % (base_name, joint_name, yaw_rad, base_name, target)
+
+    if "</robot>" in text:
+        text = text.replace("</robot>", injection + "</robot>", 1)
+    else:
+        text = text.rstrip() + "\n" + injection + "</robot>\n"
+
+    Path(urdf_path).write_text(text, encoding="utf-8")
     return True, target
 
 
 def front_fix(model, urdf_path, rest_bbox, swept_bbox, *, asset_root=None):
     """Detect the front, bake into the URDF, rotate bboxes. Returns a summary dict."""
-    corr = analyze_front(model, asset_root=asset_root)
+    corr = declared_front(model)
     if corr is None:
         return {"correction_yaw": None, "applied": False}
     if abs(corr) < 1e-6:

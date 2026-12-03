@@ -309,7 +309,7 @@ INDEX_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SEAL viewer</title>
+<title>SEAL Asset Viewer</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0e0e14; }
   #viewer { position: fixed; inset: 0; left: 230px; }

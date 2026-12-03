@@ -40,11 +40,13 @@ the browser fetches Three.js + OrbitControls + OBJLoader from jsDelivr.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
 import threading
+import urllib.parse
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -274,8 +276,10 @@ def build_scene(layout_path, arti_paths, placements=None):
             prefix = "u%d_" % i
             remap = {}
             for m in urdf["meshes"]:
-                remap[m["key"]] = prefix + m["key"]
-                mesh_map[remap[m["key"]]] = str((urdf_path.parent / m["file"]).resolve())
+                abs_p = str((urdf_path.parent / m["file"]).resolve())
+                k = hashlib.sha1(abs_p.encode("utf-8")).hexdigest()
+                remap[m["key"]] = k
+                mesh_map[k] = abs_p
             for ln in urdf["links"].values():
                 for vis in ln["visuals"]:
                     if "mesh_key" in vis:
@@ -306,8 +310,10 @@ def build_scene(layout_path, arti_paths, placements=None):
             prefix = "u%d_" % (len(arti_paths or []) + i)
             remap = {}
             for m in urdf["meshes"]:
-                remap[m["key"]] = prefix + m["key"]
-                mesh_map[remap[m["key"]]] = str((urdf_path.parent / m["file"]).resolve())
+                abs_p = str((urdf_path.parent / m["file"]).resolve())
+                k = hashlib.sha1(abs_p.encode("utf-8")).hexdigest()
+                remap[m["key"]] = k
+                mesh_map[k] = abs_p
             for ln in urdf["links"].values():
                 for vis in ln["visuals"]:
                     if "mesh_key" in vis:
@@ -336,7 +342,7 @@ INDEX_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SEAL viewer</title>
+<title>SEAL Room Viewer</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0e0e14; }
   #viewer { position: fixed; inset: 0; }
@@ -351,16 +357,37 @@ INDEX_HTML = """<!doctype html>
   #animbtn { position: fixed; top: 12px; right: 12px; background: rgba(24,24,34,0.9); color: #ddd; border: 1px solid #3a3a4a;
              padding: 8px 14px; border-radius: 6px; font-size: 13px; cursor: pointer; z-index: 10; }
   #animbtn:hover { border-color: #ffd166; color: #ffd166; }
+  #probebtn { position: fixed; top: 55px; right: 12px; z-index: 12; background: #242432; color: #eee;
+              border: 1px solid #3a3a4a; border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+  #probe-readout { position: fixed; top: 96px; right: 12px; z-index: 12; max-width: calc(100vw - 170px);
+                   color: #ddd; background: #242432; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+  #room-bar { position: fixed; top: 12px; left: 12px; display: none; flex-direction: column; gap: 6px; z-index: 15; }
+  #room-bar .rbtn { background: rgba(24,24,34,0.9); color: #ccc; border: 1px solid #3a3a4a; padding: 7px 12px;
+                    border-radius: 6px; font-size: 13px; cursor: pointer; text-align: left; white-space: nowrap; text-decoration: none; }
+  #room-bar .rbtn:hover { border-color: #ffd166; color: #ffd166; }
+  #room-bar .rbtn.active { background: rgba(58,58,74,0.95); color: #ffd166; border-color: #ffd166; }
+  #room-bar select.rbtn { color-scheme: dark; margin-left: 10px; }
+  #run-status { position: fixed; top: 55px; right: 12px; z-index: 14; width: max-content;
+                max-width: min(310px, calc(100vw - 180px)); box-sizing: border-box;
+                padding: 9px 12px; color: #e4e4ef; background: rgba(24,24,34,0.95);
+                border: 1px solid #3a3a4a; border-radius: 6px; font-size: 13px; overflow-wrap: anywhere; }
+  #run-status strong, #run-status span { display: block; }
+  #run-status span { margin-top: 5px; }
+  #run-status[data-status="failed"] strong { color: #ff9c9c; }
   #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; color: #ff7777;
          font-size: 15px; z-index: 20; text-align: center; padding: 24px; white-space: pre-wrap; }
 </style>
 </head>
 <body>
 <div id="viewer"></div>
+<nav id="room-bar" aria-label="Rooms"></nav>
+<div id="run-status" role="status" hidden></div>
 <div id="tooltip"></div>
 <div id="legend">layout OBB axes: <span class="x">X</span> &nbsp;<span class="y">Y</span>&nbsp;(up)&nbsp; <span class="z">Z</span></div>
 <div id="err"></div>
 <button id="animbtn">Animate joints</button>
+<button id="probebtn" type="button" hidden>View probe</button>
+<div id="probe-readout" role="status" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/OBJLoader.js"></script>
@@ -519,7 +546,7 @@ INDEX_HTML = """<!doctype html>
       Object.keys(linkGroups).forEach(function (n) { if (!jointByChild[n]) placed.add(linkGroups[n]); });
     }
     urdfGroup.add(placed);
-    var model = { name: urdf.name, linkGroups: linkGroups, joints: joints, jointByChild: jointByChild };
+    var model = { name: urdf.name, nodeId: urdf.result_name, linkGroups: linkGroups, joints: joints, jointByChild: jointByChild };
     urdfModels.push(model);
     joints.forEach(function (j) { setJointTransform(model, j, clampAngle(j)); });
 
@@ -588,13 +615,71 @@ INDEX_HTML = """<!doctype html>
     controls.update();
   }
 
-  fetch('/scene.json').then(function (r) { return r.json(); }).then(function (data) {
+  var roomParam = (window.location.search.match(/[?&]room=(\d+)/) || [])[1] || '0';
+  var roomBar = document.getElementById('room-bar');
+  fetch('/rooms.json').then(function (r) { return r.json(); }).then(function (d) {
+    var names = d.names || [];
+    var groups = d.groups || [];
+    if (names.length > 1) {
+      var activeIndex = Math.min(parseInt(roomParam, 10), names.length - 1);
+      var shownGroups = new Set();
+      roomBar.style.display = 'flex';
+      names.forEach(function (name, i) {
+        var group = groups[i];
+        if (group && shownGroups.has(group)) return;
+        if (group) shownGroups.add(group);
+        var b = document.createElement('a');
+        b.className = 'rbtn';
+        b.textContent = group || name;
+        b.href = '/?room=' + i;
+        var active = group ? groups[activeIndex] === group : i === activeIndex;
+        if (active) {
+          b.classList.add('active');
+          b.setAttribute('aria-current', 'page');
+        }
+        roomBar.appendChild(b);
+        if (group && active) {
+          var select = document.createElement('select');
+          select.className = 'rbtn';
+          select.setAttribute('aria-label', group + ' variant');
+          names.forEach(function (variantName, j) {
+            if (groups[j] !== group) return;
+            var option = document.createElement('option');
+            option.value = String(j);
+            option.textContent = variantName;
+            select.appendChild(option);
+          });
+          select.value = String(activeIndex);
+          select.addEventListener('change', function () {
+            window.location.href = '/?room=' + this.value;
+          });
+          roomBar.appendChild(select);
+        }
+      });
+    }
+  }).catch(function () {});
+
+  fetch('/scene.json?room=' + roomParam).then(function (r) { return r.json(); }).then(function (data) {
+    if (data.run) {
+      var runStatus = document.getElementById('run-status');
+      var title = document.createElement('strong');
+      title.textContent = data.run.title;
+      runStatus.appendChild(title);
+      [data.run.message, data.run.note].filter(Boolean).forEach(function (text) {
+        var line = document.createElement('span');
+        line.textContent = text;
+        runStatus.appendChild(line);
+      });
+      runStatus.dataset.status = data.run.status;
+      runStatus.hidden = false;
+      if (!(data.urdfs || []).length) document.getElementById('animbtn').hidden = true;
+    }
     if (data.error) { fail(data.error + '\\n\\nRun with --config scene.json (see room_viewer.py --help).'); }
     if (data.layout && data.layout.nodes) { layoutEdges = data.layout.edges || []; buildLayout(data.layout.nodes); }
     var urdfPromises = (data.urdfs || []).map(function (u) { return buildURDF(u); });
     Promise.all(urdfPromises).then(function () {
       if (!layoutMeshes.length && !urdfModels.length) {
-        if (!data.error) fail('Nothing to render: no layout or arti output selected.\\n\\nPass --config / --layout / --arti.');
+        if (!data.error && !data.run) fail('Nothing to render: no layout or arti output selected.\\n\\nPass --config / --layout / --arti.');
         return;
       }
       var legend = document.getElementById('legend');
@@ -608,18 +693,77 @@ INDEX_HTML = """<!doctype html>
       legend.innerHTML = parts.join(' &nbsp;&middot;&nbsp; ');
       animStart = performance.now();  // start the loop cleanly once everything is loaded
       frameAll();
+      if (data.verification) initVerification(data.verification, data.probe_mode);
     }).catch(function (e) { fail('Failed to load URDF meshes: ' + e); });
   }).catch(function (e) { fail('Failed to load /scene.json: ' + e); });
 
   var animateJoints = true;   // auto-play: loop every joint through its [lower, upper] range
   var animStart = performance.now();
+  var verifiedPlayback = null;
+  var inspectionRoom = false;
+  var pathStarted = null;
   var animBtn = document.getElementById('animbtn');
   animBtn.textContent = 'Pause animation';
   animBtn.addEventListener('click', function () {
+    if (inspectionRoom) {
+      if (verifiedPlayback) {
+        verifiedPlayback.set(verifiedPlayback.path[0]);
+        pathStarted = performance.now();
+      }
+      return;
+    }
     animateJoints = !animateJoints;
     animStart = performance.now();
     this.textContent = animateJoints ? 'Pause animation' : 'Play animation';
   });
+
+  function initVerification(report, mode) {
+    inspectionRoom = true;
+    animateJoints = false;
+    var isEdited = mode === 'after';
+    var probe = isEdited ? report.after : report.before;
+    var model = urdfModels.find(function (entry) { return entry.nodeId === report.target_id; });
+    var joint = model && model.joints.find(function (entry) { return entry.name === report.joint; });
+    if (isEdited && joint) {
+      verifiedPlayback = {
+        path: report.path,
+        set: function (q) { setJointTransform(model, joint, q); }
+      };
+      animBtn.textContent = 'Play verified motion';
+    } else {
+      animBtn.hidden = true;
+    }
+    var button = document.getElementById('probebtn');
+    var readout = document.getElementById('probe-readout');
+    var showing = false;
+    var orbitPosition = camera.position.clone();
+    var orbitTarget = controls.target.clone();
+    button.hidden = false;
+    button.textContent = 'View from ' + probe.node_id.replace(/_/g, ' ');
+    button.addEventListener('click', function () {
+      showing = !showing;
+      pathStarted = null;
+      var ids = new Set(urdfModels.map(function (entry) { return entry.nodeId; }));
+      layoutMeshes.forEach(function (mesh) { mesh.visible = !showing || !ids.has(mesh.userData.o.id); });
+      clearAxes();
+      if (showing) {
+        if (verifiedPlayback) verifiedPlayback.set(report.path[report.path.length - 1]);
+        camera.position.fromArray(probe.eye);
+        controls.target.fromArray(report.after.focus);
+        readout.textContent = probe.angle_deg.toFixed(1) + '° facing error · ' +
+          (100 * probe.visible_fraction).toFixed(0) + '% of sight rays clear';
+        button.textContent = 'Back to room view';
+      } else {
+        if (verifiedPlayback) verifiedPlayback.set(report.path[0]);
+        camera.position.copy(orbitPosition);
+        controls.target.copy(orbitTarget);
+        button.textContent = 'View from ' + probe.node_id.replace(/_/g, ' ');
+      }
+      readout.hidden = !showing;
+      controls.update();
+    });
+    if (new URLSearchParams(location.search).get('view') === 'probe') button.click();
+  }
 
   var raycaster = new THREE.Raycaster();
   var pointer = new THREE.Vector2();
@@ -673,7 +817,15 @@ INDEX_HTML = """<!doctype html>
 
   function animate() {
     requestAnimationFrame(animate);
-    if (animateJoints) {
+    if (pathStarted !== null && verifiedPlayback) {
+      var fraction = Math.min(1, (performance.now() - pathStarted) / 2000);
+      var path = verifiedPlayback.path;
+      var index = fraction * (path.length - 1);
+      var left = Math.floor(index);
+      var right = Math.min(path.length - 1, left + 1);
+      verifiedPlayback.set(path[left] + (path[right] - path[left]) * (index - left));
+      if (fraction === 1) pathStarted = null;
+    } else if (animateJoints) {
       var t = (performance.now() - animStart) / 1000;
       urdfModels.forEach(function (model) {
         model.joints.forEach(function (j, i) {
@@ -709,41 +861,84 @@ class Handler(BaseHTTPRequestHandler):
     cli_layout = None      # --layout CLI override (fixed)
     cli_arti = None        # --arti CLI override (fixed)
     cli_placements = None  # --placements CLI override (fixed)
-    mesh_map = {}          # key -> absolute mesh filename (set by last /scene.json)
+    mesh_map = {}          # key -> absolute mesh filename for scenes served in this process
     _lock = threading.Lock()
 
-    def _send(self, code, ctype, body):
+    def _send(self, code, ctype, body, cache_control="no-store"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
         if path == "/":
             self._send(200, "text/html; charset=utf-8", INDEX_HTML.encode("utf-8"))
+        elif path == "/rooms.json":
+            rooms, _rooms_error = _resolve_rooms(Handler.config_path)
+            navigation = {
+                "names": [r["name"] for r in (rooms or [])],
+                "groups": [r["group"] for r in (rooms or [])],
+            }
+            self._send(200, "application/json; charset=utf-8", json.dumps(navigation).encode("utf-8"))
         elif path == "/scene.json":
-            layout_path, arti_paths, placements_path, config_error = _resolve_targets(
-                Handler.config_path, Handler.cli_layout, Handler.cli_arti, Handler.cli_placements
-            )
-            placements = None
-            if placements_path and Path(placements_path).is_file():
+            rooms, rooms_error = _resolve_rooms(Handler.config_path)
+            if rooms:
+                idx = 0
                 try:
-                    placements = json.loads(Path(placements_path).read_text(encoding="utf-8"))
-                    if not isinstance(placements, list):
+                    idx = int((query.get("room") or ["0"])[0])
+                except (TypeError, ValueError):
+                    idx = 0
+                idx = max(0, min(idx, len(rooms) - 1))
+                r = rooms[idx]
+                placements = None
+                if r["placements_path"] and Path(r["placements_path"]).is_file():
+                    try:
+                        placements = json.loads(Path(r["placements_path"]).read_text(encoding="utf-8"))
+                        if not isinstance(placements, list):
+                            placements = None
+                    except (OSError, ValueError):
                         placements = None
-                except (OSError, ValueError):
-                    placements = None
-            print("[viewer] layout=%s arti=%s placements=%s" % (layout_path, arti_paths, placements_path), file=sys.stderr, flush=True)
-            scene, mesh_map = build_scene(layout_path, arti_paths, placements)
-            if config_error:
-                prefix = (scene.get("error") + "; ") if scene.get("error") else ""
-                scene["error"] = prefix + "config: " + config_error
-            with Handler._lock:
-                Handler.mesh_map = mesh_map
-            self._send(200, "application/json; charset=utf-8", json.dumps(scene).encode("utf-8"))
+                scene, mesh_map = build_scene(r["layout_path"], r["arti_paths"], placements)
+                scene["name"] = r["name"]
+                scene["room_index"] = idx
+                scene["room_count"] = len(rooms)
+                if r["run"]:
+                    scene["run"] = r["run"]
+                if r["verification_path"]:
+                    try:
+                        scene["verification"] = json.loads(r["verification_path"].read_text(encoding="utf-8"))
+                        scene["probe_mode"] = r["probe_mode"]
+                    except (OSError, ValueError) as error:
+                        scene["error"] = "verification: " + str(error)
+                if rooms_error:
+                    scene["error"] = "config: " + rooms_error
+                with Handler._lock:
+                    Handler.mesh_map.update(mesh_map)
+                self._send(200, "application/json; charset=utf-8", json.dumps(scene).encode("utf-8"))
+            else:
+                layout_path, arti_paths, placements_path, config_error = _resolve_targets(
+                    Handler.config_path, Handler.cli_layout, Handler.cli_arti, Handler.cli_placements
+                )
+                placements = None
+                if placements_path and Path(placements_path).is_file():
+                    try:
+                        placements = json.loads(Path(placements_path).read_text(encoding="utf-8"))
+                        if not isinstance(placements, list):
+                            placements = None
+                    except (OSError, ValueError):
+                        placements = None
+                print("[viewer] layout=%s arti=%s placements=%s" % (layout_path, arti_paths, placements_path), file=sys.stderr, flush=True)
+                scene, mesh_map = build_scene(layout_path, arti_paths, placements)
+                if config_error:
+                    prefix = (scene.get("error") + "; ") if scene.get("error") else ""
+                    scene["error"] = prefix + "config: " + config_error
+                with Handler._lock:
+                    Handler.mesh_map.update(mesh_map)
+                self._send(200, "application/json; charset=utf-8", json.dumps(scene).encode("utf-8"))
         elif path.startswith("/mesh/"):
             self._serve_mesh(path[len("/mesh/"):])
         else:
@@ -759,7 +954,8 @@ class Handler(BaseHTTPRequestHandler):
         if not full.is_file():
             self._send(404, "text/plain", b"mesh file missing")
             return
-        self._send(200, "text/plain; charset=utf-8", full.read_bytes())
+        self._send(200, "text/plain; charset=utf-8", full.read_bytes(),
+                   cache_control="public, max-age=31536000, immutable")
 
     def log_message(self, fmt, *args):
         pass  # quiet
@@ -815,6 +1011,49 @@ def _resolve_targets(config_path, cli_layout, cli_arti, cli_placements=None):
     arti_paths = [_resolve(a, bases) for a in arti_list]
     placements_path = _resolve(placements, bases) if placements else None
     return layout_path, arti_paths, placements_path, config_error
+
+
+def _resolve_rooms(config_path):
+    """Resolve a multi-room config ``{"rooms": [{name, layout, placements, arti}]}``.
+
+    Returns ``(rooms, error)`` where ``rooms`` is a list of
+    ``{name, layout_path, arti_paths, placements_path}``, or ``None`` when the
+    config is single-room (no ``rooms`` key). CLI overrides are ignored here.
+    """
+    if config_path is None:
+        return None, None
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return None, "cannot read %s: %s" % (config_path, e)
+    rooms_cfg = cfg.get("rooms")
+    if not isinstance(rooms_cfg, list) or not rooms_cfg:
+        return None, None
+    bases = [config_path.parent, BASE_ROOT, OUTPUT_DIR]
+    rooms = []
+    for i, rc in enumerate(rooms_cfg):
+        name = rc.get("name") or ("room %d" % (i + 1))
+        layout = _resolve(rc["layout"], bases) if rc.get("layout") else None
+        arti = rc.get("arti")
+        if isinstance(arti, str):
+            arti_list = [arti]
+        elif isinstance(arti, list):
+            arti_list = arti
+        else:
+            arti_list = []
+        arti_paths = [_resolve(a, bases) for a in arti_list if a]
+        placements = _resolve(rc["placements"], bases) if rc.get("placements") else None
+        rooms.append({
+            "name": name,
+            "group": rc.get("group"),
+            "run": rc.get("run"),
+            "verification_path": _resolve(rc["verification"], bases) if rc.get("verification") else None,
+            "probe_mode": rc.get("probe_mode"),
+            "layout_path": layout,
+            "arti_paths": arti_paths,
+            "placements_path": placements,
+        })
+    return rooms, None
 
 
 def main():

@@ -131,6 +131,38 @@ def validate_asset_result(data) -> list:
     return errors
 
 
+def validate_asset_edit_request(data) -> list:
+    """Validate the fixed-anchor extension of a placement request."""
+    errors = validate_placement_request(data)
+    if not isinstance(data, dict):
+        return errors
+    if data.get("kind") != "asset_edit":
+        errors.append("kind: expected asset_edit")
+    for field in ("source_id", "source_record", "source_urdf", "target_id", "support_id",
+                  "feature_link", "description", "instruction"):
+        _check_str(errors, data, field)
+    for field in ("preserve_links", "remove_links", "locked_ids", "layout_components"):
+        values = data.get(field)
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+            errors.append(f"{field}: expected a list of non-empty identifiers")
+    anchor = data.get("anchor")
+    if not isinstance(anchor, dict) or not isinstance(anchor.get("support"), dict):
+        errors.append("anchor: expected a support and a mounting frame")
+    else:
+        for field in ("center", "theta"):
+            _check_vec3(errors, anchor, field)
+    views = data.get("views")
+    if not isinstance(views, list) or len(views) != 2 or any(not isinstance(v, dict) for v in views):
+        errors.append("views: expected ordinary and alternate viewing targets")
+    else:
+        for view in views:
+            _check_str(errors, view, "node_id")
+            _check_vec3(errors, view, "eye")
+    if not isinstance(data.get("obstacles"), list):
+        errors.append("obstacles: expected a list of scene nodes")
+    return errors
+
+
 # --------------------------------------------------------------------------- #
 # builders — construct a versioned message dict
 # --------------------------------------------------------------------------- #

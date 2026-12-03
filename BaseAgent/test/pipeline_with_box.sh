@@ -9,7 +9,23 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."   # BaseAgent root
 
-TASK="reconstruct a room with a wooden chair, a coffee table, a floor lamp, a desk computer, a ceramic mug, a glass bottle, a hardcover book, a chest of drawers, a flower vase, and a wall clock"
+# Select a scene (1-5):  SCENE=3 bash test/pipeline_with_box.sh   (default: 1)
+SCENE="${SCENE:-1}"
+
+TASKS=(
+  "reconstruct a kitchen with a refrigerator, a stove, a kitchen counter, a microwave, a kettle, a dining table, four dining chairs, a pendant lamp, a potted plant, and a wall clock"
+  "reconstruct a living room with a sofa, a coffee table, a floor lamp, a television, a bookshelf, a rug, a potted plant, a side table, two armchairs, a table lamp, and a framed picture"
+  "reconstruct a bedroom with a bed, a nightstand, a wardrobe, a dresser, a desk, an office chair, a floor lamp, a table lamp, a rug, a mirror, and a potted plant"
+  "reconstruct a dining room with a dining table, four dining chairs, a sideboard, a pendant lamp, a rug, a potted plant, a wall clock, a serving cart, a floor lamp, and a framed picture"
+  "reconstruct a study room with a desk, an office chair, a bookshelf, a filing cabinet, a floor lamp, a desk lamp, a computer monitor, a keyboard, a mouse, a globe, a potted plant, and a wall clock"
+)
+
+if ! [[ "$SCENE" =~ ^[1-5]$ ]]; then
+  echo "SCENE must be 1-5, got '$SCENE'" >&2
+  exit 1
+fi
+TASK="${TASKS[$((SCENE-1))]}"
+echo "[scene $SCENE] $TASK"
 
 python main.py --task "$TASK"
 

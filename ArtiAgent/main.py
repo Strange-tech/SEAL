@@ -15,6 +15,7 @@ from basic_tools import ReadFileTool, WriteFileTool, EditFileTool, ListFilesTool
 from tools.compile import CompileModelTool
 from tools.probe import ProbeModelTool
 from tools.swept_bbox import SweptBboxTool
+from tools.scene_constraints import CheckSceneConstraintsTool
 from tools.find_examples import FindExamplesTool
 from agent.bbox import compute_model_swept_bbox, compute_rest_bbox
 from registry_layer import Registry
@@ -58,7 +59,7 @@ def print_help() -> None:
 	lines.append("Options:")
 	lines.append("  -h, --help                 Show this help and exit")
 	lines.append("  --task <text>               The user request (required)")
-	lines.append("  --provider <name>           LLM provider: deepseek | qwen")
+	lines.append("  --provider <name>           LLM provider: deepseek | openai | qwen")
 	lines.append("                              default: $PROVIDER or 'deepseek'")
 	lines.append("  --model <id>                Override the model id (highest priority)")
 	lines.append("  --image <path>              Optional reference image (requires provider vision)")
@@ -68,6 +69,7 @@ def print_help() -> None:
 	lines.append("                              default: 'auto' (expand prompts <= 8 words)")
 	lines.append("  --max-rounds <n>            Maximum agent rounds before stopping (default: 100)")
 	lines.append("                              pass 'unlimited' (or 0) for no round limit")
+	lines.append("  --placement-request <path>  Structured constraints for an asset edit")
 	lines.append("  --edit <record_id>          Edit (fork) an existing record with a new task")
 	lines.append("  --reason <mode>           With --edit: 'creation' (default) or 'fix_bugs'")
 	lines.append("                              'fix_bugs' distills this edit into a reusable skill")
@@ -86,7 +88,7 @@ def print_help() -> None:
 		lines.append(f"    extra_body             = {spec.extra_body}")
 	lines.append("")
 	lines.append("Model selection priority:")
-	lines.append("  --model  >  {NAME}_MODEL  >  MODEL (deepseek only)  >  default_model")
+	lines.append("  --model  >  {NAME}_MODEL  >  MODEL (deepseek or openai)  >  default_model")
 	lines.append("")
 	lines.append("Auto-structure:")
 	lines.append("  --structure always   always expand the prompt into a design brief")
@@ -96,14 +98,15 @@ def print_help() -> None:
 	lines.append("")
 	lines.append("Environment variables:")
 	lines.append("  PROVIDER            default provider ('deepseek')")
-	lines.append("  OPENAI_API_KEY      DeepSeek API key")
+	lines.append("  OPENAI_API_KEY      API key for OpenAI and legacy DeepSeek")
 	lines.append("  DASHSCOPE_API_KEY   Qwen API key")
 	lines.append("  DEEPSEEK_MODEL      DeepSeek model override")
+	lines.append("  OPENAI_MODEL        OpenAI model override")
 	lines.append("  QWEN_MODEL          Qwen model override")
-	lines.append("  MODEL               generic model override (DeepSeek only)")
+	lines.append("  MODEL               generic model override (OpenAI or DeepSeek)")
 	lines.append("  DEEPSEEK_BASE_URL   DeepSeek endpoint override")
 	lines.append("  QWEN_BASE_URL       Qwen endpoint override")
-	lines.append("  OPENAI_BASE_URL     DeepSeek endpoint override (legacy)")
+	lines.append("  OPENAI_BASE_URL     OpenAI API base URL (also used by the legacy DeepSeek configuration)")
 	print("\n".join(lines))
 
 def _run_review(session_id: str) -> None:
@@ -194,7 +197,22 @@ def _box_constraint_text(box):
 		"After each compile, the harness reports the delta between this reference box and the object's actual box (position/scale/rotation). Analyze whether the actual box is acceptable; if not, adjust the model and recompile.",
 		"</box_constraint>",
 	])
-def _emit_with_bboxes(emit_result, record_dir, repo_root, box=None):
+
+
+def _relation_constraint_text(relation):
+	if not relation:
+		return ""
+	rel = relation.strip()
+	if "mounted" in rel.lower():
+		note = ("This object is MOUNTED on the wall/ceiling. Do NOT generate a base, stand, or legs. "
+			"Give it a flat back (wall) or a hanging cord/rod (ceiling) instead.")
+	else:
+		note = ("This object RESTS ON TOP of %s. Give it a flat, stable bottom so it sits level "
+			"on that surface; do not add unnecessary legs." % rel)
+	return "<relation_constraint>\n" + note + "\n</relation_constraint>"
+
+
+def _emit_with_bboxes(emit_result, record_dir, repo_root, box=None, *, preserve_frame=False):
 	rest_bbox = {"center": (0.0, 0.0, 0.0), "dims": (0.0, 0.0, 0.0)}
 	swept_bbox = {"center": (0.0, 0.0, 0.0), "dims": (0.0, 0.0, 0.0)}
 	try:
@@ -211,22 +229,23 @@ def _emit_with_bboxes(emit_result, record_dir, repo_root, box=None):
 		rest_bbox = {"center": (0.0, 0.0, 0.0), "dims": box["dims"]}
 	if box and not any(swept_bbox["dims"]):
 		swept_bbox = {"center": (0.0, 0.0, 0.0), "dims": box["dims"]}
-	# deterministic functional-front fix (no LLM): detect + bake into URDF + rotate bboxes
-	try:
-		from agent.front_detect import front_fix_from_model_path
-		_record_id = Path(record_dir).name
-		_urdf = repo_root / "data" / "cache" / "record_materialization" / _record_id / "model.urdf"
-		_fix = front_fix_from_model_path(Path("model.py"), _urdf, rest_bbox, swept_bbox, asset_root=Path(".bbox_tmp"))
-		if _fix.get("applied"):
-			rest_bbox = _fix["rest_bbox"]
-			swept_bbox = _fix["swept_bbox"]
-			print(f"[front-fix] corrected functional front by {_fix['correction_yaw']:.0f}deg", file=sys.stderr)
-		elif _fix.get("correction_yaw") is not None:
-			print("[front-fix] functional front already +z", file=sys.stderr)
-		else:
-			print("[front-fix] no confident front signal, skipped", file=sys.stderr)
-	except Exception as e:
-		print(f"[front-fix] skipped: {e}", file=sys.stderr)
+	if not preserve_frame:
+		# deterministic functional-front fix (no LLM): detect + bake into URDF + rotate bboxes
+		try:
+			from agent.front_detect import front_fix_from_model_path
+			_record_id = Path(record_dir).name
+			_urdf = repo_root / "data" / "cache" / "record_materialization" / _record_id / "model.urdf"
+			_fix = front_fix_from_model_path(Path("model.py"), _urdf, rest_bbox, swept_bbox, asset_root=Path(".bbox_tmp"))
+			if _fix.get("applied"):
+				rest_bbox = _fix["rest_bbox"]
+				swept_bbox = _fix["swept_bbox"]
+				print(f"[front-fix] corrected functional front by {_fix['correction_yaw']:.0f}deg", file=sys.stderr)
+			elif _fix.get("correction_yaw") is not None:
+				print("[front-fix] functional front already +z", file=sys.stderr)
+			else:
+				print("[front-fix] no functional_front declaration, skipped", file=sys.stderr)
+		except Exception as e:
+			print(f"[front-fix] skipped: {e}", file=sys.stderr)
 	placement_center = box["center"] if box else (0.0, 0.0, 0.0)
 	placement_rpy = box["rpy"] if box else (0.0, 0.0, 0.0)
 	_emit_result(emit_result, record_dir, center=placement_center, rpy=placement_rpy, rest_bbox=rest_bbox, swept_bbox=swept_bbox)
@@ -255,12 +274,14 @@ def main():
 	review_requested = False
 	reason = "creation"
 	box_arg = None
+	placement_request_path = None
+	relation_arg = None
 	positional = []
 	i = 0
 	raw_args = sys.argv[1:]
 	while i < len(raw_args):
 		a = raw_args[i]
-		if a in ("--provider", "--model", "--image", "--emit-result", "--structure", "--max-rounds", "--edit", "--task", "--reason", "--box"):
+		if a in ("--provider", "--model", "--image", "--emit-result", "--structure", "--max-rounds", "--edit", "--task", "--reason", "--box", "--relations", "--placement-request"):
 			if i + 1 >= len(raw_args):
 				print(f"Usage: {a} <value>", file=sys.stderr)
 				sys.exit(1)
@@ -277,12 +298,16 @@ def main():
 				structure_mode = "never"
 			elif a == "--edit":
 				edit_record_id = raw_args[i + 1]
+			elif a == "--placement-request":
+				placement_request_path = raw_args[i + 1]
 			elif a == "--task":
 				task = raw_args[i + 1]
 			elif a == "--reason":
 				reason = raw_args[i + 1]
 			elif a == "--box":
 				box_arg = raw_args[i + 1]
+			elif a == "--relations":
+				relation_arg = raw_args[i + 1]
 			else:
 				max_rounds = raw_args[i + 1]
 			i += 2
@@ -303,6 +328,8 @@ def main():
 			structure_mode = a.split("=", 1)[1]
 		elif a.startswith("--edit="):
 			edit_record_id = a.split("=", 1)[1]
+		elif a.startswith("--placement-request="):
+			placement_request_path = a.split("=", 1)[1]
 		elif a.startswith("--task="):
 			task = a.split("=", 1)[1]
 		elif a.startswith("--max-rounds="):
@@ -311,6 +338,8 @@ def main():
 			reason = a.split("=", 1)[1]
 		elif a.startswith("--box="):
 			box_arg = a.split("=", 1)[1]
+		elif a.startswith("--relations="):
+			relation_arg = a.split("=", 1)[1]
 		else:
 			positional.append(a)
 		i += 1
@@ -337,6 +366,16 @@ def main():
 	if reason not in ("creation", "fix_bugs"):
 		print(f"Error: --reason must be one of creation|fix_bugs, got {reason!r}", file=sys.stderr)
 		sys.exit(1)
+	placement_request = None
+	if placement_request_path:
+		try:
+			placement_request_path = Path(placement_request_path).resolve()
+			placement_request = json.loads(placement_request_path.read_text(encoding="utf-8"))
+			if not edit_record_id or placement_request["source_record"] != edit_record_id or placement_request["kind"] != "asset_edit":
+				raise ValueError("The placement request must match the parent asset edit record.")
+		except (OSError, ValueError, TypeError, KeyError) as error:
+			print(f"Invalid placement request: {error}", file=sys.stderr)
+			sys.exit(1)
 	if reason == "fix_bugs" and not edit_record_id:
 		print("Error: --reason fix_bugs requires --edit <record_id>", file=sys.stderr)
 		sys.exit(1)
@@ -348,6 +387,9 @@ def main():
 			print(f"Error: {e}", file=sys.stderr)
 			sys.exit(1)
 		print(f"[Box constraint: center={box['center']} dims={box['dims']} rpy={box['rpy']}]", file=sys.stderr)
+	relation = relation_arg.strip() if relation_arg else None
+	if relation:
+		print(f"[Relation: {relation}]", file=sys.stderr)
 
 	try:
 		provider = get_provider(provider_name, model=model_override)
@@ -382,6 +424,8 @@ def main():
 		"- Read the current `model.py` before editing.\n"
 		"- Author the object with its geometric centre at the world origin (0,0,0), in canonical y-up / +z-forward orientation (front +z, up +y). Do NOT apply any position offset or rotation; the scene placement is applied separately by the renderer.\n"
 		"- Author the object so its FUNCTIONAL FRONT faces +z (the side a person faces/interacts with: a chair's seat opening, a monitor's screen, a clock's face, a drawer's opening). Name such parts semantically (e.g. `screen`, `face`, `dial`, `seat`, `backrest`, `drawer`, `door`) so downstream tooling can recognize them.\n"
+		"- After building, DECLARE the ACTUAL facing of the functional front by setting `object_model.meta['functional_front']` to one of '+z' / '-z' / '+x' / '-x' (report the real direction in YOUR geometry, e.g. a chair whose seat opening ended up at -z declares '-z').\n"
+		"- Keep the total part count low (hard limit 64; aim <= 40). Merge repeated features into fewer parts: a keyboard is ONE housing + a few key rows (NOT ~100 individual keycaps), a drawer is ONE box (NOT per-wall panels).\n"
 		"- SDK docs are read with `read_file` using the virtual paths in the preloaded quickstart "
 		"index (e.g. docs/sdk/references/core-types.md, docs/sdk/references/articulated-object.md, "
         "docs/sdk/references/geometry/hinges.md).\n"
@@ -402,6 +446,8 @@ def main():
 	system_note = designer_prompt + "\n\n" + sdk_docs + "\n\n" + runtime_guidance
 	if box:
 		system_note += "\n\n" + _box_constraint_text(box)
+	if relation:
+		system_note += "\n\n" + _relation_constraint_text(relation)
 
 	if skills:
 		system_note += (
@@ -419,7 +465,20 @@ def main():
 			This is an edit request for an existing Articraft asset. The parent model.py has already been staged as the editable starting file. Treat that staged code as the current asset source, preserve the parts that still satisfy the original object, and make the smallest coherent set of changes needed for the new user request. Do not assume prior conversation history is available; use the staged code and this edit prompt as the source of truth.
 			</edit_guidance>"""
 
+	if placement_request:
+		system_note += (
+			"\n<fixed_mount_frame>\n"
+			"For this edit, the mounting root is anchored on the support plane at local Z=0. "
+			"Use Y up and +Z into the room. This overrides any earlier request to center the asset geometrically. "
+			"Preserve the specified link geometry and local visual transforms. "
+			"The reference bbox gives scale cues; it does not constrain the depth needed by movable parts. "
+			"Use check_scene_constraints after compile_model and use its geometric evidence when selecting a final version. "
+			"Connected moving and fixed solids should meet at the joint without large interpenetrating volumes. "
+			"\n</fixed_mount_frame>"
+		)
 	tools = [ReadFileTool(), WriteFileTool(), EditFileTool(), BashTool(), CompileModelTool(box=box), ProbeModelTool(), SweptBboxTool(), FindExamplesTool()]
+	if placement_request:
+		tools.append(CheckSceneConstraintsTool(placement_request_path))
 	if skills:
 		tools.append(SkillTool(skills))
 	sub_agent = SubAgentTool(provider, list(tools), skills)
@@ -479,7 +538,22 @@ def main():
 				print(f"[Structured brief added{' (image-grounded)' if image_path else ''}]", file=sys.stderr)
 	if box:
 		task = f"{task}\n\n{_box_constraint_text(box)}"
+	if relation:
+		task += "\n\n" + _relation_constraint_text(relation)
 
+	if placement_request:
+		context = {key: placement_request[key] for key in ("preserve_links", "remove_links", "feature_link", "views", "anchor")}
+		task += (
+			"\n\nFixed-anchor assembly instructions override the generic geometric-center convention. "
+			"Author in meters, Y-up, with the asset origin on the fixed support surface (local Z=0), "
+			"inward direction +Z, and fixed mounting root touching that plane without penetrating it. "
+			"Preserve the named geometry in its original link-local coordinates, visual origins and scale. Update its joint origin to place it. "
+			"Remove obsolete links and their old tests. Exactly one limited moving joint is supported for this edit. "
+			"The view requested first must work at zero; the alternate view must be reached in a collision-free path. "
+			"Use compile_model and check_scene_constraints; keep revising based on witnesses until verified or a concrete limit is reached. "
+			"The anchor and eyes below are in room/world coordinates; do not bake the world transform into the asset.\n"
+			+ json.dumps(context, ensure_ascii=False)
+		)
 	if image_path:
 		user_content = [
 			{"type": "text", "text": task},
@@ -561,7 +635,7 @@ def main():
 			print(f"[record: {_record_id}]", file=sys.stderr)
 			print(f"[record dir: {_record_dir}]", file=sys.stderr)
 			if emit_result:
-				_emit_with_bboxes(emit_result, _record_dir, repo_root, box)
+				_emit_with_bboxes(emit_result, _record_dir, repo_root, box, preserve_frame=bool(placement_request))
 			if review_requested:
 				_run_review(sess.id)
 			if edit_record_id and reason == "fix_bugs":
@@ -584,7 +658,7 @@ def main():
 	print(f"[record: {_record_id}]", file=sys.stderr)
 	print(f"[record dir: {_record_dir}]", file=sys.stderr)
 	if emit_result:
-		_emit_with_bboxes(emit_result, _record_dir, repo_root, box)
+		_emit_with_bboxes(emit_result, _record_dir, repo_root, box, preserve_frame=bool(placement_request))
 	if review_requested:
 		_run_review(sess.id)
 	if edit_record_id and reason == "fix_bugs":

@@ -1,5 +1,71 @@
 {
-  "layout": "output/layoutagent/reconstruct-a-room-with-a-wooden-chair-a-coffee-__1_refined.json",
-  "placements": "output/layoutagent/reconstruct-a-room-with-a-wooden-chair-a-coffee-__1_placements.json",
-  "arti": []
+  "rooms": [
+    {
+      "name": "kitchen",
+      "layout": "output/layoutagent/reconstruct-a-kitchen-with-a-refrigerator-a-stov__3_refined.json",
+      "placements": "output/layoutagent/reconstruct-a-kitchen-with-a-refrigerator-a-stov__3_placements.json"
+    },
+    {
+      "name": "living room",
+      "layout": "output/layoutagent/reconstruct-a-living-room-with-a-sofa-a-coffee-t__2_refined.json",
+      "placements": "output/layoutagent/reconstruct-a-living-room-with-a-sofa-a-coffee-t__2_placements.json"
+    },
+    {
+      "name": "bedroom",
+      "layout": "output/layoutagent/reconstruct-a-bedroom-with-a-bed-a-nightstand-a-__1_refined.json",
+      "placements": "output/layoutagent/reconstruct-a-bedroom-with-a-bed-a-nightstand-a-__1_placements.json"
+    },
+    {
+      "name": "dining room",
+      "layout": "output/edits/dining-room-move-table-left.pKJT3LDi/layout.json",
+      "placements": "output/edits/dining-room-move-table-left.pKJT3LDi/placements.json"
+    },
+    {
+      "name": "study room",
+      "layout": "output/layoutagent/reconstruct-a-study-room-with-a-desk-an-office-c__1_refined.json",
+      "placements": "output/layoutagent/reconstruct-a-study-room-with-a-desk-an-office-c__1_placements.json"
+    },
+    {
+      "name": "Original scene",
+      "layout": "output/layoutagent/create-a-living-and-dining-room-for-the-initial-_refined.json",
+      "placements": "output/layoutagent/create-a-living-and-dining-room-for-the-initial-_placements.json",
+      "group": "TV test",
+      "verification": "output/edits/tv-wall-mount-20261202T155652032634587Z/verification.json",
+      "probe_mode": "before"
+    },
+    {
+      "name": "Baseline",
+      "group": "TV test",
+      "layout": "output/edits/tv-wall-mount-baseline-20261202T143430Z/layout.json",
+      "run": {
+        "status": "failed",
+        "title": "Baseline failed",
+        "message": "Scene edit failed: New objects need assets: wall_mounted_tv",
+        "note": "Showing the saved layout proposal as bounding boxes. No wall-mount asset or swivel joint was produced."
+      }
+    },
+    {
+      "name": "Constrained edit",
+      "group": "TV test",
+      "layout": "output/edits/tv-wall-mount-20261202T155652032634587Z/layout.json",
+      "placements": "output/edits/tv-wall-mount-20261202T155652032634587Z/placements.json",
+      "verification": "output/edits/tv-wall-mount-20261202T155652032634587Z/verification.json",
+      "probe_mode": "after"
+    },
+    {
+      "name": "Pull-down shelf test",
+      "layout": "output/layoutagent/build-a-kitchen-for-a-wall-cabinet-shelf-retrofi_refined.json",
+      "placements": "output/layoutagent/build-a-kitchen-for-a-wall-cabinet-shelf-retrofi_placements.json"
+    },
+    {
+      "name": "Glass partition test",
+      "layout": "output/layoutagent/build-a-living-room-and-study-for-a-double-glass_refined.json",
+      "placements": "output/layoutagent/build-a-living-room-and-study-for-a-double-glass_placements.json"
+    },
+    {
+      "name": "Folding table test",
+      "layout": "output/layoutagent/create-a-dining-room-with-four-legged-furniture-_refined.json",
+      "placements": "output/layoutagent/create-a-dining-room-with-four-legged-furniture-_placements.json"
+    }
+  ]
 }

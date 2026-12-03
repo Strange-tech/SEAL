@@ -117,11 +117,11 @@ def validate_scene_graph(graph, floor_tolerance=0.05, supports_tolerance=0.02):
     # ---- collision check (floor excluded; embedded_in/overlaps_ok exempt) ----
     for i in range(len(nodes)):
         a = nodes[i]
-        if a["type"] == "floor":
+        if a["type"] in ("floor", "ceiling"):
             continue
         for j in range(i + 1, len(nodes)):
             b = nodes[j]
-            if b["type"] == "floor":
+            if b["type"] in ("floor", "ceiling"):
                 continue
             if frozenset((a["id"], b["id"])) in exempt:
                 continue
@@ -134,7 +134,7 @@ def validate_scene_graph(graph, floor_tolerance=0.05, supports_tolerance=0.02):
         notes.append("no floor node; floating check skipped")
     else:
         for n in nodes:
-            if n["type"] in ("floor", "door", "window"):
+            if n["type"] in ("floor", "ceiling", "door", "window"):
                 continue
             if n["id"] in supported:
                 continue

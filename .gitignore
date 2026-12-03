@@ -26,6 +26,10 @@ records_manifest.jsonl
 .compile_tmp/
 .bbox_tmp/
 .realbbox_tmp/
+.trash/
+*.bak
+*.log
+/LayoutAgent/room.py
 
 # --- Generated 3D assets / meshes / scenes ---
 *.obj

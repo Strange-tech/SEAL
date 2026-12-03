@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import readline  # arrow-key line editing + command history in the REPL
@@ -26,7 +27,8 @@ from basic_tools import ReadFileTool, WriteFileTool, EditFileTool, ListFilesTool
 from memory import compose_system_prompt
 from skill import discover_skills, SkillTool
 from subagent import SubAgentTool
-from provider import Provider
+from provider import PROVIDERS, Provider, default_provider
+from runtime_env import load_runtime_environment
 from agent.structurer import structure_task, TOOL_CAPABILITIES
 from tools.call_subagent import CallLayoutAgentTool, CallArtiAgentTool, ReconstructSceneTool, set_current_image
 
@@ -37,6 +39,7 @@ HELP_TEXT = """Usage: python main.py [options]
 Modes:
   python main.py --task <text> [--image <path>]     one-shot run
   python main.py [--repl] [--image <path>]          interactive REPL (long-running session)
+  python main.py edit --help                      edit an existing scene and reuse its assets
 
 Options:
   --help, -h          Show this help and exit
@@ -45,7 +48,7 @@ Options:
   --repl              Force interactive REPL mode (default when --task is absent)
   --stream            Stream the reply token-by-token (default in REPL mode)
   -c <session_id>     Resume an existing session
-  --provider <name>   LLM provider: deepseek | qwen (default: PROVIDER env or deepseek)
+  --provider <name>   LLM provider: deepseek | openai | qwen
   --model <id>        Model id override (default: per-provider env var or provider default)
   -restore <path>     Restore files (basic_tools.restore tool)
 
@@ -57,10 +60,10 @@ REPL commands:
   /exit, /quit        Exit the REPL
 
 Environment:
-  OPENAI_API_KEY      Required (DeepSeek key; DASHSCOPE_API_KEY for Qwen)
-  PROVIDER            Provider name (default deepseek)
-  MODEL               Model name (DeepSeek only, for backward compatibility)
-  OPENAI_BASE_URL     API base URL (DeepSeek only; defaults to the provider's base URL)
+  OPENAI_API_KEY      API key for OpenAI and legacy DeepSeek (Qwen uses DASHSCOPE_API_KEY)
+  PROVIDER            Provider name (default: inferred from OPENAI_BASE_URL, or deepseek)
+  MODEL               Generic model override for OpenAI and DeepSeek
+  OPENAI_BASE_URL     OpenAI API base URL (also used by the legacy DeepSeek configuration)
 """
 
 REPL_HELP = """REPL commands:
@@ -125,27 +128,24 @@ def _seal_banner() -> str:
     return chr(10).join(lines)
 
 
-def _resolve_model(provider: str, model: str) -> str:
-    """Effective model id (mirrors provider.py priority chain)."""
-    from provider import PROVIDERS
-    spec = PROVIDERS.get((provider or "").strip().lower())
-    if spec is None:
-        return model or ""
-    env_model = os.environ.get(spec.model_env, "")
-    if not env_model and spec.honor_generic_model:
-        env_model = os.environ.get("MODEL", "")
-    return model or env_model or spec.default_model
-
-
-def _startup_banner(provider: str, model: str, cwd: str) -> str:
-    """Pixel seal with a 3-line info column to its right."""
+def _startup_banner(system: str, provider: str, model: str, base_url: str,
+                    api_key_set: bool, cwd: str) -> str:
+    """Pixel seal with the effective runtime settings to its right."""
+    try:
+        url = urlsplit(base_url)
+        address = (
+            url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+            if url.scheme in ("http", "https") and url.hostname else "(invalid URL)"
+        )
+    except ValueError:
+        address = "(invalid URL)"
     seal_lines = _seal_banner().split(chr(10))
     info = [
         "",
         "SEAL v0.0.1",
-        "",
+        f"[system] {system}",
         f"[provider] {provider}   [model] {model}",
-        "",
+        f"[api] {address}   [key] {'configured' if api_key_set else 'missing'}",
         cwd,
     ]
     gap = "   "
@@ -357,6 +357,11 @@ def run_repl(agent, initial_image, initial_task=None, struct_provider=None):
 def main():
     raw_args = sys.argv[1:]
 
+    if raw_args[:1] == ["edit"]:
+        from scene_edit import run_cli
+
+        sys.exit(run_cli(raw_args[1:]))
+
     if "--help" in raw_args or "-h" in raw_args:
         sys.stdout.write(HELP_TEXT)
         sys.exit(0)
@@ -422,10 +427,17 @@ def main():
 
     image_path = resolve_image(image_path)
 
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    base_url = os.environ.get("OPENAI_BASE_URL", "")
-    provider = provider or os.environ.get("PROVIDER", "") or "deepseek"
-    model = model or ""
+    system = load_runtime_environment()
+    provider = (provider or os.environ.get("PROVIDER") or default_provider()).strip().lower()
+    spec = PROVIDERS.get(provider)
+    if spec is None:
+        print(f"Unknown provider {provider!r}; choose from {sorted(PROVIDERS)}", file=sys.stderr)
+        sys.exit(1)
+    api_key = os.environ.get(spec.api_key_env, "")
+    base_url = spec.resolve_base_url()
+    model = spec.resolve_model(model)
+    # Delegated projects use the same provider when their CLI has no override.
+    os.environ["PROVIDER"] = provider
 
     # streaming: default on in REPL, opt-in via --stream in one-shot
     stream = stream_flag or repl_mode
@@ -434,8 +446,8 @@ def main():
     struct_provider = _make_structurer(provider, model, api_key, base_url)
 
     if repl_mode:
-        model_label = _resolve_model(provider, model)
-        print(_startup_banner(provider, model_label, os.getcwd()), file=sys.stderr)
+        print(_startup_banner(system, provider, model, base_url, bool(api_key), os.getcwd()),
+              file=sys.stderr)
         run_repl(agent, image_path, initial_task=task, struct_provider=struct_provider)
         sys.exit(0)
 

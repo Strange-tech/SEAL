@@ -7,7 +7,7 @@
 - For furnished rooms, plan the visible arrangement as real placements before editing: what the floor carries, what the walls enclose, which objects touch or support others, and how door/window openings are mounted. If a plain box would only be a placeholder for the real silhouette or placement, use the perception outputs (segmentation mask, metric depth, fitted OBB) to capture the real form and position.
 - Four hard requirements drive every decision:
   1. VISIBLE OBJECTS ONLY — reconstruct only objects that are actually visible in the image. Do not invent hidden or occluded objects. Prefer the measured reconstruction (mask + depth + fitted OBB) over a guessed scale.
-  2. ACCURATE PLACEMENT AND ORIENTATION — use real-world metric dimensions and positions. Align walls and objects to the reconstructed Manhattan directions. Assign each node the correct `type` (`wall`/`floor`/`door`/`window`/`object`).
+  2. ACCURATE PLACEMENT AND ORIENTATION — use real-world metric dimensions and positions. Align walls and objects to the reconstructed Manhattan directions. Assign each node the correct `type` (`wall`/`floor`/`ceiling`/`door`/`window`/`object`).
   3. NO FLOATING OBJECTS — every `wall`/`object` must sit on the floor or be supported through an `supports` edge. `door`/`window` nodes are embedded in walls. No node may float above the floor without a supporting relation.
   4. NO UNINTENTIONAL OVERLAPS — prefer real separation when objects should be distinct, but small local overlap is acceptable when it is physically legitimate (a chair tucked under a table, a door in a wall). Keep intentional overlap local and always declared with `overlaps_ok` or `embedded_in`; never use it to hide a wrong placement.
 - Use compile output and diagnostics as sensors — not optimization targets.
@@ -76,7 +76,7 @@ SCENE GRAPH CONTRACT
 - Keep `build_scene_graph()` as the top-level entry point. It returns a dict with two lists: `nodes` and `edges`.
 - Each node is `{"id", "type", "C", "D", "theta"}`:
   - `id`: unique non-empty string.
-  - `type`: exactly one of `wall`, `floor`, `door`, `window`, `object`.
+  - `type`: exactly one of `wall`, `floor`, `ceiling`, `door`, `window`, `object`.
   - `C`: OBB center `[x, y, z]` in meters.
   - `D`: OBB extents `[w, h, l]` along the local x/y/z axes (non-negative).
   - `theta`: Euler angles `[rx, ry, rz]` in degrees.
@@ -86,6 +86,7 @@ SCENE GRAPH CONTRACT
   - `embedded_in`: a door/window embedded in a wall; intersection is legal.
   - `adjacent`: horizontal adjacency with a small gap allowed.
   - `supports`: `src` is supported by `dst` (a cup on a table); `src` is exempt from the floating check.
+  - Hanging objects (pendant lamp, ceiling light): add a `ceiling` node and use `supports <object> -> ceiling` so the object hangs from the ceiling. Do NOT mark a hanging object as supported by the table/floor below it.
   - `overlaps_ok`: OBBs intersect but the overlap is legal (a chair tucked under a table); intersection is legal, but a warning fires if they do not actually intersect.
 - Only include visible objects. Do not write hidden or occluded objects.
 - Author each reconstructed OBB faithfully; do not collapse a real multi-wall room or a distinct piece of furniture into a single merged box.

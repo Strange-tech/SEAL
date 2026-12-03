@@ -24,7 +24,7 @@ level camera; with camera pitch/roll, the SDK's alignment routine
 """
 
 # node types: wall and floor are structural elements, door/window are openings embedded in walls, object is a regular object.
-NODE_TYPES = ("wall", "floor", "door", "window", "object")
+NODE_TYPES = ("wall", "floor", "ceiling", "door", "window", "object")
 
 # four spatial relations (see plan.md line 7)
 EDGE_TYPES = (

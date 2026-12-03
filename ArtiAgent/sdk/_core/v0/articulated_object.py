@@ -67,6 +67,9 @@ def _articulation_name_ref(value: Union[str, Articulation], *, field_name: str) 
     return name
 
 
+MAX_PARTS = 64
+
+
 @dataclass
 class ArticulatedObject:
     """Root object model for articulated products and assemblies."""
@@ -119,6 +122,11 @@ class ArticulatedObject:
             meta=dict(meta or {}),
             assets=self.assets,
         )
+        if len(self.parts) >= MAX_PARTS:
+            raise ValidationError(
+                "too many parts: %d (max %d) - merge repeated features into fewer parts"
+                % (len(self.parts) + 1, MAX_PARTS)
+            )
         self.parts.append(part)
         self._part_index[name] = part
         return part

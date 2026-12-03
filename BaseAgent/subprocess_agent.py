@@ -141,6 +141,19 @@ def _read_json(path: str | None) -> Any:
         return None
 
 
+def _run_layout(args, timeout):
+    # A LayoutAgent invocation owns room.py and room.obj until its record is published.
+    if os.name != "posix":
+        return _run(LAYOUT_AGENT_DIR, LAYOUT_PYTHON, args, timeout)
+    import fcntl
+
+    lock = LAYOUT_AGENT_DIR / ".sessions" / ".room-workspace.lock"
+    lock.parent.mkdir(exist_ok=True)
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return _run(LAYOUT_AGENT_DIR, LAYOUT_PYTHON, args, timeout)
+
+
 def _slug(text: str) -> str:
     """Turn a task into a short filesystem-safe name for the output filename."""
     s = re.sub(r"[^0-9a-zA-Z]+", "-", (text or "").lower()).strip("-")
@@ -197,6 +210,7 @@ def run_layout_agent(
     task: str,
     *,
     image_path: str | None = None,
+    edit_room_id: str | None = None,
     emit_scene_graph: str | None = None,
     state_save_path: str | None = None,
     provider: str | None = None,
@@ -227,6 +241,8 @@ def run_layout_agent(
         state_save_path = str(BASE_ROOT / "output" / "layoutagent" / Path(image_path).stem)
 
     args = ["--task", task]
+    if edit_room_id:
+        args += ["--edit", edit_room_id]
     if image_path:
         args += ["--image", str(image_path)]
     args += ["--emit-scene-graph", str(out_path)]
@@ -237,7 +253,7 @@ def run_layout_agent(
     if model:
         args += ["--model", model]
 
-    proc = _run(LAYOUT_AGENT_DIR, LAYOUT_PYTHON, args, timeout)
+    proc = _run_layout(args, timeout)
     payload = _read_json(str(out_path))
     out = _delegation_result("LayoutAgent", proc, out_path, payload)
     if payload is not None and out.get("ok"):
@@ -260,6 +276,9 @@ def run_arti_agent(
     provider: str | None = None,
     model: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
+    relations: str | None = None,
+    edit_record_id: str | None = None,
+    placement_request: str | None = None,
 ) -> dict:
     """Delegate a single object's geometry to ArtiAgent and return its emitted result.
 
@@ -274,7 +293,7 @@ def run_arti_agent(
     out_path = Path(emit_result) if emit_result else _default_output("artiagent", task)
 
     # Versioned placement request: the Layout->Arti handoff, persisted for traceability.
-    if box:
+    if box and placement_request is None:
         req = build_placement_request(
             object_id=out_path.stem,
             label=task,
@@ -289,11 +308,17 @@ def run_arti_agent(
             req_path.write_text(json.dumps(req, ensure_ascii=False, indent=2), encoding="utf-8")
 
     args = ["--task", task]
+    if edit_record_id:
+        args += ["--edit", edit_record_id]
+    if placement_request:
+        args += ["--placement-request", str(Path(placement_request).resolve())]
     if image_path:
         args += ["--image", str(image_path)]
     args += ["--emit-result", str(out_path)]
     if box:
         args += ["--box", _box_to_arg(box)]
+    if relations:
+        args += ["--relations", relations]
     if provider:
         args += ["--provider", provider]
     if model:
@@ -309,6 +334,8 @@ def run_arti_agent(
             if errs:
                 out["contract_errors"] = errs
         return out
+    except SubprocessError as e:
+        return {"agent": "ArtiAgent", "ok": False, "timed_out": "timed out" in str(e), "error": str(e)}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -341,7 +368,7 @@ def run_layout_apply_bboxes(
         args += ["--provider", provider]
     if model:
         args += ["--model", model]
-    proc = _run(LAYOUT_AGENT_DIR, LAYOUT_PYTHON, args, timeout)
+    proc = _run_layout(args, timeout)
     return _delegation_result("LayoutAgent", proc, out_path, _read_json(str(out_path)))
 
 
@@ -419,6 +446,31 @@ def _object_label(name: str) -> str:
     s = re.sub(r"_\d+$", "", (name or "").strip())
     s = s.replace("_", " ").strip()
     return s or name
+
+
+def _support_relation(obj: dict, node_by_id: dict, edges: list) -> str | None:
+    """Return the generation relation for an object (mounted/supported), or None.
+
+    The scene graph encodes both "mounted on wall" and "supported by X" with a single
+    ``supports`` edge (src = supported object, dst = the supporting surface). We tell
+    ArtiAgent which case it is so it can drop the base/legs for wall-mounted objects
+    or keep a flat bottom for objects resting on another object.
+    """
+    srcs = {obj.get("key")} | {n.get("id") for n in obj.get("nodes", []) if n.get("id")}
+    for e in edges:
+        if e.get("type") != "supports":
+            continue
+        if e.get("src") not in srcs:
+            continue
+        supporter = node_by_id.get(e.get("dst"))
+        if not supporter:
+            continue
+        stype = (supporter.get("type") or "").lower()
+        if stype == "wall":
+            return "mounted on wall"
+        if stype == "object":
+            return "supported by " + (supporter.get("class") or supporter.get("id"))
+    return None
 
 
 def _object_class(obj: dict) -> str:
@@ -596,6 +648,7 @@ def orchestrate_reconstruct(
     scene_graph = layout.get("result") or {}
     nodes = scene_graph.get("nodes") or []
     object_nodes = [n for n in nodes if (n.get("type") or "").lower() == "object"]
+    node_by_id = {n.get("id"): n for n in nodes if n.get("id")}
 
     # 2. perception manifest: name -> mask relpath (e.g. "sofa" -> "masks/sofa.npy")
     manifest = layout.get("perception") or {}
@@ -666,6 +719,7 @@ def orchestrate_reconstruct(
                     image_path=rep["img"],
                     emit_result=str(rep_path),
                     box=rep["box"],
+                    relations=_support_relation(rep, node_by_id, scene_graph.get("edges") or []),
                     provider=provider,
                     model=model,
                     timeout=timeout,
@@ -677,6 +731,23 @@ def orchestrate_reconstruct(
                     entry = fut.result()
                 except Exception as e:
                     entry = {"agent": "ArtiAgent", "ok": False, "error": str(e)}
+                # Retry timed-out objects once, reusing the SAME emit_result path but a
+                # shorter (last-word) task name to raise the odds of success.
+                if entry.get("timed_out"):
+                    rep = objs[0]
+                    short = (rep["text"] or "").strip().split()[-1] if (rep["text"] or "").strip() else ""
+                    if short and short != (rep["text"] or "").strip():
+                        print(f"[ArtiAgent] retry {rep['key']!r} as {short!r} (same emit_result)", file=sys.stderr)
+                        entry = run_arti_agent(
+                            short,
+                            image_path=rep["img"],
+                            emit_result=str(rep_path),
+                            box=rep["box"],
+                            relations=_support_relation(rep, node_by_id, scene_graph.get("edges") or []),
+                            provider=provider,
+                            model=model,
+                            timeout=timeout,
+                        )
                 result = entry.get("result") or {}
                 asset_dir = result.get("asset_dir")
                 rest = result.get("rest_bbox")

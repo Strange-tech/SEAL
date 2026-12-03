@@ -40,15 +40,15 @@ Options:
   --state-save-path <dir>  Save the perception state (image/reconstruction/masks/boxes) to <dir>
   --edit <room_id>    Edit an existing room (fork its room.py + lineage as the starting point)
   -c <session_id>     Resume an existing session (used with --task)
-  --provider <name>   LLM provider: deepseek | qwen (default: PROVIDER env or deepseek)
+  --provider <name>   LLM provider: deepseek | openai | qwen (default: PROVIDER env or deepseek)
   --model <id>        Model id override (default: per-provider env var or provider default)
   -restore <path>     Restore files (basic_tools.restore tool)
 
 Environment:
-  OPENAI_API_KEY      Required (DeepSeek key; DASHSCOPE_API_KEY for Qwen)
+  OPENAI_API_KEY      API key for OpenAI and legacy DeepSeek (Qwen uses DASHSCOPE_API_KEY)
   PROVIDER            Provider name (default deepseek)
-  MODEL               Model name (DeepSeek only, for backward compatibility)
-  OPENAI_BASE_URL     API base URL (DeepSeek only; defaults to the provider's base URL)
+  MODEL               Generic model override for OpenAI and DeepSeek
+  OPENAI_BASE_URL     OpenAI API base URL (also used by the legacy DeepSeek configuration)
 """
 
 
@@ -141,8 +141,8 @@ def resolve_supports(graph, bboxes=None):
         if e.get("type") != "supports":
             continue
         dst = by_id.get(e.get("dst"))
-        if dst and dst.get("type") == "wall":
-            continue  # wall-mounted: out of scope (only vertical stacking for now)
+        if dst and dst.get("type") in ("wall", "ceiling"):
+            continue  # wall/ceiling-mounted: out of scope (only vertical stacking for now)
         support_of[e.get("src")] = e.get("dst")
     if not support_of:
         return graph
@@ -309,14 +309,9 @@ def main():
         sys.stderr.write(HELP_TEXT)
         sys.exit(1)
 
-    # Pass the DeepSeek key through when present; Provider resolves the per-provider
-    # key (OPENAI_API_KEY for deepseek / DASHSCOPE_API_KEY for qwen) and validates it.
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    # empty base_url -> Provider resolves it per-provider (DEEPSEEK/QWEN default or *(_BASE_URL) override)
-    base_url = os.environ.get("OPENAI_BASE_URL", "")
-
     provider = provider or os.environ.get("PROVIDER", "") or "deepseek"
-    model = model or ""  # empty -> Provider resolves the per-provider env var / default model
+    vlm_provider = Provider(provider, model=model)
+    api_key, base_url, model = vlm_provider.api_key, vlm_provider.base_url, vlm_provider.model
 
     skills = discover_skills()
 
@@ -324,8 +319,6 @@ def main():
     state = PerceptionState(state_image)
 
     # A dedicated provider for the overlap-resolver's VLM check (same model/key as the agent).
-    vlm_provider = Provider(provider, model=model, api_key=api_key)
-    vlm_provider.base_url = (base_url or vlm_provider.base_url).rstrip("/")
     overlap_resolver = lambda: resolve_overlaps(state, vlm_provider)
 
     tools = [
